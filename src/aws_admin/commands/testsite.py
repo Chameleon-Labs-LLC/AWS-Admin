@@ -21,6 +21,7 @@ URLs only. Deployment-specific names come from ``[testsite]`` in config.toml.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.cookiejar
@@ -34,6 +35,11 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+try:  # POSIX only; aws-admin runs in WSL
+    import fcntl
+except ImportError:  # pragma: no cover - native Windows
+    fcntl = None  # type: ignore[assignment]
 
 from .. import config, vault
 from ..aws_client import amplify_client
@@ -138,23 +144,43 @@ def _save_state(state: dict) -> None:
     vault._write_private(_state_path(), json.dumps(state, indent=2, sort_keys=True).encode())
 
 
+@contextlib.contextmanager
+def _secrets_lock():
+    """Exclusive lock around a secrets read-generate-write, so two commands
+    upgrading the same vault cannot each invent different values. Waits for the
+    holder (the critical section is a few milliseconds)."""
+    _dir().mkdir(parents=True, exist_ok=True)
+    fd = os.open(_secrets_path().with_name("secrets.enc.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the flock
+
+
 def _load_secrets(create: bool = False) -> dict:
-    """Decrypt the test-site secrets, generating any that are missing."""
+    """Decrypt the test-site secrets, generating any that are missing.
+
+    Anything missing is generated under a lock after re-reading the file, so a
+    concurrent writer's values are kept, never overwritten.
+    """
     path = _secrets_path()
     if path.exists():
         data = vault.decrypt(path.read_bytes())
-    elif create:
-        data = {}
-    else:
+        if all(data.get(k) for k in SECRET_KEYS):
+            return data
+    elif not create:
         raise FileNotFoundError("No testsite secrets yet. Run `aws-admin testsite up` first.")
-    changed = False
-    for key in SECRET_KEYS:
-        if not data.get(key):
-            data[key] = _GENERATORS.get(key, lambda: _secrets.token_urlsafe(32))()
-            changed = True
-    if changed:
-        _dir().mkdir(parents=True, exist_ok=True)
-        vault._write_private(path, vault.encrypt(data))
+    with _secrets_lock():
+        data = vault.decrypt(path.read_bytes()) if path.exists() else {}
+        changed = False
+        for key in SECRET_KEYS:
+            if not data.get(key):
+                data[key] = _GENERATORS.get(key, lambda: _secrets.token_urlsafe(32))()
+                changed = True
+        if changed:
+            vault._write_private(path, vault.encrypt(data))
     return data
 
 
@@ -404,7 +430,8 @@ def seed(ts: TestSiteSettings | None = None, _connect=None) -> str:
     for the non-admin so an e2e run that enrols it can repeat. Without the
     columns (a database not yet migrated) MFA is skipped. The app only decrypts
     the secret if it has ``MFA_ENCRYPTION_KEY``: run ``testsite up`` once after
-    this change lands to push it.
+    this change lands to push it, then redeploy any already-deployed branch
+    (``testsite deploy <branch>``) before the app sees it.
     """
     import bcrypt
     import psycopg
@@ -599,7 +626,9 @@ def up(github_token: str | None = None, client=None, _connect=None) -> str:
     """Create or refresh the test role, database and Amplify app. Idempotent.
 
     Run once after the MFA seeding change lands: it pushes MFA_ENCRYPTION_KEY
-    to the app env (the vault gains the key on first load).
+    to the app env (the vault gains the key on first load). An already-deployed
+    branch must then be redeployed (``testsite deploy <branch>``) before the app
+    sees it.
     """
     ts = settings()
     s = _load_secrets(create=True)

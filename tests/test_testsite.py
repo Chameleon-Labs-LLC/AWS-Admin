@@ -705,3 +705,25 @@ def test_seed_skips_mfa_when_recovery_table_missing(with_testsite):
 def test_mfa_box_rejects_bad_iv_length():
     with pytest.raises(ValueError):
         ts.mfa_box(bytes(32), "u", b"s", iv=bytes(11))
+
+
+def test_secret_backfill_keeps_a_concurrent_writers_values(with_testsite, monkeypatch):
+    from aws_admin import vault
+    old = {k: "old-" + k for k in
+           ("db_password", "auth_secret", "basic_password", "admin_password", "user_password")}
+    ts._dir().mkdir(parents=True, exist_ok=True)
+    vault._write_private(ts._secrets_path(), vault.encrypt(old))
+    winner = dict(old, mfa_key="winner-key", admin_totp_secret="WINNERTOTP")
+    real_flock = ts.fcntl.flock
+    fired = []
+
+    def flock(fd, op):
+        if not fired:  # the other command finishes its backfill just before we lock
+            fired.append(1)
+            vault._write_private(ts._secrets_path(), vault.encrypt(winner))
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(ts.fcntl, "flock", flock)
+    s = ts._load_secrets()
+    assert fired and s["mfa_key"] == "winner-key" and s["admin_totp_secret"] == "WINNERTOTP"
+    assert ts._load_secrets()["mfa_key"] == "winner-key"
