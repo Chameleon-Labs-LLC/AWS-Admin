@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,9 +48,18 @@ ADMIN_EMAIL = "agent-admin@example.com"
 USER_EMAIL = "agent-user@example.com"
 BASIC_AUTH_USER = "agent"
 SECRET_KEYS = ("db_password", "auth_secret", "basic_password",
-               "admin_password", "user_password")
+               "admin_password", "user_password", "mfa_key", "admin_totp_secret")
 APP_ENV_KEYS = ("AUTH_SECRET", "AUTH_TRUST_HOST", "DATABASE_URL",
-                "NEXT_PUBLIC_TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY")
+                "MFA_ENCRYPTION_KEY", "NEXT_PUBLIC_TURNSTILE_SITE_KEY",
+                "TURNSTILE_SECRET_KEY")
+
+# Secrets with a required format; every other key is token_urlsafe(32).
+# mfa_key: base64 of 32 bytes (the AES-256 key, MFA_ENCRYPTION_KEY).
+# admin_totp_secret: unpadded base32 of 20 bytes (the test admin's TOTP secret).
+_GENERATORS: dict[str, Callable[[], str]] = {
+    "mfa_key": lambda: base64.b64encode(os.urandom(32)).decode(),
+    "admin_totp_secret": lambda: base64.b32encode(os.urandom(20)).decode().rstrip("="),
+}
 BRANCH_ENV_KEYS = ("AUTH_URL", "NEXTAUTH_URL", "SITE_URL")
 
 
@@ -140,12 +150,31 @@ def _load_secrets(create: bool = False) -> dict:
     changed = False
     for key in SECRET_KEYS:
         if not data.get(key):
-            data[key] = _secrets.token_urlsafe(32)
+            data[key] = _GENERATORS.get(key, lambda: _secrets.token_urlsafe(32))()
             changed = True
     if changed:
         _dir().mkdir(parents=True, exist_ok=True)
         vault._write_private(path, vault.encrypt(data))
     return data
+
+
+# --------------------------------------------------------------------------
+# MFA
+# --------------------------------------------------------------------------
+
+def mfa_box(key: bytes, user_id: str, secret: bytes, iv: bytes | None = None) -> bytes:
+    """Encrypt a TOTP secret the way ChameleonLabs stores it in users."mfaSecretEnc".
+
+    Layout: 0x01 || iv(12) || ciphertext || tag(16), AES-256-GCM, associated data
+    ``chameleonlabs:mfa:<userId>``. ``iv`` is for tests; leave it None otherwise.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if len(key) != 32:
+        raise ValueError("MFA key must be 32 bytes")
+    iv = iv if iv is not None else os.urandom(12)
+    aad = f"chameleonlabs:mfa:{user_id}".encode()
+    return b"\x01" + iv + AESGCM(key).encrypt(iv, secret, aad)
 
 
 # --------------------------------------------------------------------------
@@ -366,7 +395,15 @@ def drop_database(ts: TestSiteSettings, _connect=None) -> list[str]:
 
 
 def seed(ts: TestSiteSettings | None = None, _connect=None) -> str:
-    """Upsert one admin and one non-admin email/password account in the test DB."""
+    """Upsert one admin and one non-admin email/password account in the test DB.
+
+    When the ``users`` table has the MFA columns, also enrol the admin with the
+    vault's test-only TOTP secret (encrypted under ``mfa_key``) and clear MFA
+    for the non-admin so an e2e run that enrols it can repeat. Without the
+    columns (a database not yet migrated) MFA is skipped. The app only decrypts
+    the secret if it has ``MFA_ENCRYPTION_KEY``: run ``testsite up`` once after
+    this change lands to push it.
+    """
     import bcrypt
     import psycopg
 
@@ -392,10 +429,37 @@ def seed(ts: TestSiteSettings | None = None, _connect=None) -> str:
                 (uid, email, "Agent test " + ("admin" if is_admin else "user"),
                  pw_hash, is_admin),
             )
+        cur.execute("SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name = 'users' AND column_name = 'mfaSecretEnc'")
+        has_mfa = cur.fetchone() is not None
+        if has_mfa:
+            ids = {}
+            for email in (ADMIN_EMAIL, USER_EMAIL):
+                cur.execute("SELECT id FROM users WHERE email = %s", (email,))
+                ids[email] = cur.fetchone()[0]
+            box = mfa_box(base64.b64decode(s["mfa_key"]), ids[ADMIN_EMAIL],
+                          base64.b32decode(_pad_b32(s["admin_totp_secret"])))
+            cur.execute(
+                'UPDATE users SET "mfaSecretEnc" = %s, "mfaEnabledAt" = now(), '
+                '"mfaLastStep" = NULL, "mfaFailedCount" = 0, "mfaWindowStart" = NULL, '
+                '"mfaWindowCount" = 0 WHERE id = %s', (box, ids[ADMIN_EMAIL]))
+            cur.execute(
+                'UPDATE users SET "mfaSecretEnc" = NULL, "mfaEnabledAt" = NULL, '
+                '"mfaLastStep" = NULL, "mfaFailedCount" = 0, "mfaWindowStart" = NULL, '
+                '"mfaWindowCount" = 0 WHERE id = %s', (ids[USER_EMAIL],))
+            for email in (ADMIN_EMAIL, USER_EMAIL):
+                cur.execute('DELETE FROM mfa_recovery_codes WHERE "userId" = %s',
+                            (ids[email],))
         conn.commit()
     finally:
         conn.close()
-    return f"seeded test accounts: {ADMIN_EMAIL} (admin), {USER_EMAIL} (non-admin)"
+    mfa = ("; admin enrolled in MFA" if has_mfa
+           else "; MFA columns not present; admin not enrolled")
+    return f"seeded test accounts: {ADMIN_EMAIL} (admin), {USER_EMAIL} (non-admin){mfa}"
+
+
+def _pad_b32(value: str) -> str:
+    return value + "=" * (-len(value) % 8)
 
 
 # --------------------------------------------------------------------------
@@ -471,6 +535,7 @@ def _app_env(ts: TestSiteSettings, s: dict) -> dict:
         "AUTH_SECRET": s["auth_secret"],
         "AUTH_TRUST_HOST": "true",
         "DATABASE_URL": database_url(ts, s),
+        "MFA_ENCRYPTION_KEY": s["mfa_key"],
         "NEXT_PUBLIC_TURNSTILE_SITE_KEY": TURNSTILE_TEST_SITE_KEY,
         "TURNSTILE_SECRET_KEY": TURNSTILE_TEST_SECRET_KEY,
     }
@@ -524,7 +589,11 @@ def ensure_app(ts: TestSiteSettings, s: dict, github_token: str | None = None,
 
 
 def up(github_token: str | None = None, client=None, _connect=None) -> str:
-    """Create or refresh the test role, database and Amplify app. Idempotent."""
+    """Create or refresh the test role, database and Amplify app. Idempotent.
+
+    Run once after the MFA seeding change lands: it pushes MFA_ENCRYPTION_KEY
+    to the app env (the vault gains the key on first load).
+    """
     ts = settings()
     s = _load_secrets(create=True)
     lines = ensure_database(ts, s, _connect=_connect)
@@ -764,7 +833,8 @@ def exec_with_db(argv: list[str], _run=None) -> int:
 
 
 def creds_to_file(path: str) -> str:
-    """Write the basic-auth and test-account credentials to a 0600 file for a human.
+    """Write the basic-auth, test-account and admin TOTP-secret credentials to a
+    0600 file for a human.
 
     Prints only the path, never the values.
     """
@@ -775,7 +845,8 @@ def creds_to_file(path: str) -> str:
              f"basic_auth_user={BASIC_AUTH_USER}",
              f"basic_auth_password={s['basic_password']}",
              f"admin_email={ADMIN_EMAIL}", f"admin_password={s['admin_password']}",
-             f"user_email={USER_EMAIL}", f"user_password={s['user_password']}"]
+             f"user_email={USER_EMAIL}", f"user_password={s['user_password']}",
+             f"admin_totp_secret={s['admin_totp_secret']}"]
     lines += [f"url_{n}={_origin(app_id, d)}" for n, d in sorted(branches.items())]
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)

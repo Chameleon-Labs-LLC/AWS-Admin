@@ -559,3 +559,131 @@ def test_down_deletes_app_db_and_state(with_testsite):
     assert "DROP DATABASE" in repr(holder2["conn"].cur.executed)
     assert not ts._secrets_path().exists() and not ts._state_path().exists()
     assert "deleted" in out
+
+
+# --------------------------------------------------------------------------
+# MFA seeding
+# --------------------------------------------------------------------------
+
+BOX_VECTOR = ("01a0a1a2a3a4a5a6a7a8a9aaabd72a4f1970fd35875b55b6e1344ef5e847946020"
+              "e32dd22f985c18dec6bf5d09699ac319")
+
+
+def test_mfa_box_matches_shared_vector():
+    key = base64.b64decode("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+    box = ts.mfa_box(key, "agent-test-admin", b"12345678901234567890",
+                     iv=bytes.fromhex("a0a1a2a3a4a5a6a7a8a9aaab"))
+    assert box.hex() == BOX_VECTOR
+    assert len(box) == 49
+
+
+def test_load_secrets_generates_typed_mfa_secrets(with_testsite):
+    s = ts._load_secrets(create=True)
+    assert len(base64.b64decode(s["mfa_key"], validate=True)) == 32
+    assert "=" not in s["admin_totp_secret"]
+    assert len(base64.b32decode(s["admin_totp_secret"])) == 20
+
+
+def test_load_secrets_adds_mfa_keys_to_an_old_vault(with_testsite):
+    from aws_admin import vault
+    old = {k: "old-" + k for k in
+           ("db_password", "auth_secret", "basic_password", "admin_password", "user_password")}
+    ts._dir().mkdir(parents=True, exist_ok=True)
+    vault._write_private(ts._secrets_path(), vault.encrypt(old))
+    s = ts._load_secrets()
+    for k, v in old.items():
+        assert s[k] == v
+    assert len(base64.b64decode(s["mfa_key"])) == 32
+    assert len(base64.b32decode(s["admin_totp_secret"])) == 20
+    assert ts._load_secrets()["mfa_key"] == s["mfa_key"]  # persisted
+
+
+def test_app_env_carries_mfa_key(with_testsite):
+    s = ts._load_secrets(create=True)
+    env = ts._app_env(ts.settings(), s)
+    assert env["MFA_ENCRYPTION_KEY"] == s["mfa_key"]
+    assert "MFA_ENCRYPTION_KEY" in ts.APP_ENV_KEYS
+
+
+class SeedCursor:
+    def __init__(self, has_mfa_column, ids):
+        self.has_mfa_column = has_mfa_column
+        self.ids = ids
+        self.executed = []
+        self._last = None
+
+    def execute(self, query, params=None):
+        self.executed.append((query, params))
+        self._last = (query, params)
+
+    def fetchone(self):
+        query, params = self._last
+        if "information_schema.columns" in query:
+            return (1,) if self.has_mfa_column else None
+        if query.startswith("SELECT id FROM users"):
+            return (self.ids[params[0]],)
+        return None
+
+
+class SeedConn:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def cursor(self):
+        return self.cur
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _seed(with_mfa_column):
+    ts._load_secrets(create=True)
+    cur = SeedCursor(with_mfa_column, {ts.ADMIN_EMAIL: "agent-test-admin",
+                                       ts.USER_EMAIL: "agent-test-user"})
+    out = ts.seed(_connect=lambda **kw: SeedConn(cur))
+    return out, cur
+
+
+def test_seed_enrolls_admin_when_columns_exist(with_testsite):
+    out, cur = _seed(True)
+    s = ts._load_secrets()
+    assert "admin enrolled" in out
+    updates = [(q, p) for q, p in cur.executed if q.startswith("UPDATE users")]
+    admin_up = [(q, p) for q, p in updates if p and p[-1] == "agent-test-admin"]
+    assert len(admin_up) == 1
+    q, p = admin_up[0]
+    assert '"mfaSecretEnc" = %s' in q and '"mfaEnabledAt" = now()' in q
+    for col in ('"mfaLastStep" = NULL', '"mfaFailedCount" = 0',
+                '"mfaWindowStart" = NULL', '"mfaWindowCount" = 0'):
+        assert col in q
+    box = bytes(p[0])
+    assert len(box) == 49 and box[0] == 1
+    key = base64.b64decode(s["mfa_key"])
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    plain = AESGCM(key).decrypt(box[1:13], box[13:], b"chameleonlabs:mfa:agent-test-admin")
+    assert plain == base64.b32decode(s["admin_totp_secret"])
+    user_up = [(q, p) for q, p in updates if p and p[-1] == "agent-test-user"]
+    assert len(user_up) == 1
+    uq = user_up[0][0]
+    assert '"mfaSecretEnc" = NULL' in uq and '"mfaEnabledAt" = NULL' in uq
+    deletes = [p for q, p in cur.executed if "DELETE FROM mfa_recovery_codes" in q]
+    assert [("agent-test-admin",), ("agent-test-user",)] == [tuple(d) for d in deletes]
+
+
+def test_seed_skips_mfa_when_columns_missing(with_testsite):
+    out, cur = _seed(False)
+    assert "MFA columns not present; admin not enrolled" in out
+    assert not any("mfa" in q.lower() and not q.startswith("SELECT 1 FROM information_schema")
+                   for q, _ in cur.executed)
+
+
+def test_creds_file_has_totp_secret(with_testsite, tmp_path):
+    ts.up(github_token="t", client=FakeAmp(), _connect=_fresh())
+    target = tmp_path / "creds.txt"
+    out = ts.creds_to_file(str(target))
+    secret = ts._load_secrets()["admin_totp_secret"]
+    assert f"admin_totp_secret={secret}" in target.read_text().splitlines()
+    assert secret not in out
