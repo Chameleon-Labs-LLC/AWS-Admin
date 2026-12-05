@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
+- `testsite seed` enrolls the test admin in authenticator-code sign-in, and the test app gets its own `MFA_ENCRYPTION_KEY`.
+
+AI-Model: claude-opus-5-5
+
 ## [0.12.0] - 2026-11-26
 
 - `env copy KEY [KEY...] --from <app> --to <app>`: copies env-var values from one app's encrypted local snapshot to another's, unseen. Output is key and app names only: never a value, its length, or a hash.

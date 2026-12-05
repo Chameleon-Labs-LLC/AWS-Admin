@@ -349,15 +349,17 @@ aws-admin testsite exec -- npx prisma db push --skip-generate   # any command, w
 aws-admin testsite seed             # upsert an admin and a non-admin email/password test account
 aws-admin testsite smoke main       # read-only HTTP checks; exits 4 if any check fails
 aws-admin testsite status           # app, branches, last jobs, database, isolation check
-aws-admin testsite creds --to-file ~/testsite-creds.txt   # 0600 file for a human; prints the path only
+aws-admin testsite creds --to-file ~/testsite-creds.txt   # 0600 file for a human (logins and the admin's test-only TOTP secret); prints the path only
 aws-admin testsite down --yes       # delete the app, drop the database and role, remove local state
 ```
 
 What keeps it isolated:
 
 - **Separate app:** none of the source app's env vars exist on it. Its only
-  app-level vars are `AUTH_SECRET`, `AUTH_TRUST_HOST`, `DATABASE_URL` and
-  Cloudflare's public Turnstile test keys; each branch gets `AUTH_URL`,
+  app-level vars are `AUTH_SECRET`, `AUTH_TRUST_HOST`, `DATABASE_URL`,
+  `MFA_ENCRYPTION_KEY` (a test-only key from the local vault; after `up` pushes
+  it, redeploy any already-deployed branch with `testsite deploy <branch>`)
+  and Cloudflare's public Turnstile test keys; each branch gets `AUTH_URL`,
   `NEXTAUTH_URL` and `SITE_URL` for its own URL.
 - **Separate database:** `CONNECT` on it is revoked from `PUBLIC`. Every `up`
   and `status` checks that the role has no role memberships, and no privilege on
