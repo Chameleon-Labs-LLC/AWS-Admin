@@ -606,8 +606,9 @@ def test_app_env_carries_mfa_key(with_testsite):
 
 
 class SeedCursor:
-    def __init__(self, has_mfa_column, ids):
+    def __init__(self, has_mfa_column, ids, has_table=True):
         self.has_mfa_column = has_mfa_column
+        self.has_table = has_table
         self.ids = ids
         self.executed = []
         self._last = None
@@ -619,7 +620,11 @@ class SeedCursor:
     def fetchone(self):
         query, params = self._last
         if "information_schema.columns" in query:
+            assert "table_schema = current_schema()" in query
             return (1,) if self.has_mfa_column else None
+        if "information_schema.tables" in query:
+            assert "table_schema = current_schema()" in query
+            return (1,) if self.has_table else None
         if query.startswith("SELECT id FROM users"):
             return (self.ids[params[0]],)
         return None
@@ -639,10 +644,11 @@ class SeedConn:
         pass
 
 
-def _seed(with_mfa_column):
+def _seed(with_mfa_column, has_table=True):
     ts._load_secrets(create=True)
-    cur = SeedCursor(with_mfa_column, {ts.ADMIN_EMAIL: "agent-test-admin",
-                                       ts.USER_EMAIL: "agent-test-user"})
+    cur = SeedCursor(with_mfa_column, {ts.ADMIN_EMAIL: "cuid-preexisting-admin",
+                                       ts.USER_EMAIL: "cuid-preexisting-user"},
+                     has_table=has_table)
     out = ts.seed(_connect=lambda **kw: SeedConn(cur))
     return out, cur
 
@@ -652,7 +658,7 @@ def test_seed_enrolls_admin_when_columns_exist(with_testsite):
     s = ts._load_secrets()
     assert "admin enrolled" in out
     updates = [(q, p) for q, p in cur.executed if q.startswith("UPDATE users")]
-    admin_up = [(q, p) for q, p in updates if p and p[-1] == "agent-test-admin"]
+    admin_up = [(q, p) for q, p in updates if p and p[-1] == "cuid-preexisting-admin"]
     assert len(admin_up) == 1
     q, p = admin_up[0]
     assert '"mfaSecretEnc" = %s' in q and '"mfaEnabledAt" = now()' in q
@@ -663,14 +669,14 @@ def test_seed_enrolls_admin_when_columns_exist(with_testsite):
     assert len(box) == 49 and box[0] == 1
     key = base64.b64decode(s["mfa_key"])
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    plain = AESGCM(key).decrypt(box[1:13], box[13:], b"chameleonlabs:mfa:agent-test-admin")
+    plain = AESGCM(key).decrypt(box[1:13], box[13:], b"chameleonlabs:mfa:cuid-preexisting-admin")
     assert plain == base64.b32decode(s["admin_totp_secret"])
-    user_up = [(q, p) for q, p in updates if p and p[-1] == "agent-test-user"]
+    user_up = [(q, p) for q, p in updates if p and p[-1] == "cuid-preexisting-user"]
     assert len(user_up) == 1
     uq = user_up[0][0]
     assert '"mfaSecretEnc" = NULL' in uq and '"mfaEnabledAt" = NULL' in uq
     deletes = [p for q, p in cur.executed if "DELETE FROM mfa_recovery_codes" in q]
-    assert [("agent-test-admin",), ("agent-test-user",)] == [tuple(d) for d in deletes]
+    assert [("cuid-preexisting-admin",), ("cuid-preexisting-user",)] == [tuple(d) for d in deletes]
 
 
 def test_seed_skips_mfa_when_columns_missing(with_testsite):
@@ -687,3 +693,15 @@ def test_creds_file_has_totp_secret(with_testsite, tmp_path):
     secret = ts._load_secrets()["admin_totp_secret"]
     assert f"admin_totp_secret={secret}" in target.read_text().splitlines()
     assert secret not in out
+
+
+def test_seed_skips_mfa_when_recovery_table_missing(with_testsite):
+    out, cur = _seed(True, has_table=False)
+    assert "MFA columns not present; admin not enrolled" in out
+    assert not any(q.startswith("UPDATE users SET \"mfa") or "mfa_recovery_codes" in q
+                   and q.startswith("DELETE") for q, _ in cur.executed)
+
+
+def test_mfa_box_rejects_bad_iv_length():
+    with pytest.raises(ValueError):
+        ts.mfa_box(bytes(32), "u", b"s", iv=bytes(11))

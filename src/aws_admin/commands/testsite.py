@@ -172,6 +172,8 @@ def mfa_box(key: bytes, user_id: str, secret: bytes, iv: bytes | None = None) ->
 
     if len(key) != 32:
         raise ValueError("MFA key must be 32 bytes")
+    if iv is not None and len(iv) != 12:
+        raise ValueError("MFA iv must be 12 bytes")
     iv = iv if iv is not None else os.urandom(12)
     aad = f"chameleonlabs:mfa:{user_id}".encode()
     return b"\x01" + iv + AESGCM(key).encrypt(iv, secret, aad)
@@ -430,8 +432,13 @@ def seed(ts: TestSiteSettings | None = None, _connect=None) -> str:
                  pw_hash, is_admin),
             )
         cur.execute("SELECT 1 FROM information_schema.columns "
-                    "WHERE table_name = 'users' AND column_name = 'mfaSecretEnc'")
-        has_mfa = cur.fetchone() is not None
+                    "WHERE table_name = 'users' AND column_name = 'mfaSecretEnc' "
+                    "AND table_schema = current_schema()")
+        has_column = cur.fetchone() is not None
+        cur.execute("SELECT 1 FROM information_schema.tables "
+                    "WHERE table_name = 'mfa_recovery_codes' "
+                    "AND table_schema = current_schema()")
+        has_mfa = has_column and cur.fetchone() is not None
         if has_mfa:
             ids = {}
             for email in (ADMIN_EMAIL, USER_EMAIL):
