@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-30
+
+- Security update: requires cryptography 50.0.0 or newer. It has no ready-made package for Intel Macs, so installing there needs Rust and OpenSSL.
+
+Dependency manifests only, so no council review (local review in a comment). gitleaks ran in the pre-commit hook.
+
+AI-Model: claude-opus-5-6
+
 ## [0.13.0] - 2026-12-05
 
 - `testsite seed` enrolls the test admin in authenticator-code sign-in, and the test app gets its own `MFA_ENCRYPTION_KEY`.
