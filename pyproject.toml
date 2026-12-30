@@ -9,13 +9,13 @@ description = "Secure AWS admin CLI — manage Amplify env vars without leaking 
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.34",
-    "cryptography>=42.0",
+    "cryptography>=50.0.0",
     "psycopg[binary]>=3.1,<3.4",
     "bcrypt>=4.2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=9.0.3"]
 
 [project.scripts]
 aws-admin = "aws_admin.cli:main"
